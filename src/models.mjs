@@ -16,7 +16,7 @@
 // 补探只做最新的几个：magpie 给 models 钩子的预算是 20 秒（pluginListWait），
 // 一次上架一批模型时不能把选择器拖到转圈，剩下的留给下一次列模型。
 
-import { PATHS, TIMEOUT_MS, UA, apiBase, siteBase } from "./sites.mjs"
+import { PATHS, TIMEOUT_MS, UA, apiBase, providerIdOf, siteBase, wireOf } from "./sites.mjs"
 import { expiredError } from "./net.mjs"
 import { contextOf, displayName, effortsOf, entryOf, isListedDead, modalityOf, rateOf, remember, siteModels, statusFromValue } from "./catalog.mjs"
 
@@ -60,7 +60,7 @@ function modalitiesOf(modality) {
   return { input: { text: true }, output: { text: true }, attachment: false }
 }
 
-export function modelEntry(profile, id, created) {
+export function modelEntry(profile, id, created, protocol = "chat") {
   const known = entryOf(profile.id, id)
   const modality = modalityOf(known)
   const { input, output, attachment } = modalitiesOf(modality)
@@ -70,9 +70,9 @@ export function modelEntry(profile, id, created) {
   const dead = isListedDead(profile.id, id) || statusFromValue(known?.status) === "deprecated"
   return {
     id,
-    providerID: profile.id,
+    providerID: providerIdOf(profile, protocol),
     name: known?.name || displayName(id),
-    api: { id, url: apiBase(profile), npm: "@ai-sdk/openai-compatible" },
+    api: { id, url: apiBase(profile), npm: wireOf(protocol).npm },
     status: dead ? "deprecated" : "active",
     // 窗口：实测值 > 仓库声明值 > 128K。dsh 按「窗口 − 72K」当压缩阈值，
     // 报小了会把 1M 的对话在 5 万令牌处就压掉。
@@ -106,7 +106,7 @@ export function modelEntry(profile, id, created) {
 // denied / blocked 也不进 —— 它们不是「模型没了」，而是「这个账号现在调不动」，
 // 列出来只会让用户挨个点出 401。登录后实时目录里它们照样在（status=active），
 // 换个账号或绑定阿里云之后直接可用。
-export function fallbackEntries(profile) {
+export function fallbackEntries(profile, protocol = "chat") {
   return Object.fromEntries(
     Object.keys(siteModels(profile.id))
       .filter((id) => {
@@ -116,7 +116,7 @@ export function fallbackEntries(profile) {
         if (status === "denied" || status === "blocked" || status === "error") return false
         return statusFromValue(status) === "active" && !isListedDead(profile.id, id)
       })
-      .map((id) => [id, modelEntry(profile, id, undefined)]),
+      .map((id) => [id, modelEntry(profile, id, undefined, protocol)]),
   )
 }
 
@@ -207,12 +207,21 @@ async function enrich(profile, id, token) {
   if (Object.keys(patch).length) remember(profile.id, id, patch)
 }
 
-export async function modelsFor(profile, providerModels, auth, signal) {
-  const fallback = providerModels && Object.keys(providerModels).length ? providerModels : fallbackEntries(profile)
+// 上游那张表 → 某个协议的入口对象。协议只影响 providerID 和 npm，
+// 名字、窗口、倍率、状态都是同一份目录给的。
+function withProtocol(profile, rows, protocol, fallback) {
+  const out = Object.fromEntries(rows.map((m) => [m.id, modelEntry(profile, m.id, m.created, protocol)]))
+  return Object.keys(out).length ? out : fallback
+}
+
+export async function modelsFor(profile, providerModels, auth, signal, protocol = "chat") {
+  const fallback = providerModels && Object.keys(providerModels).length ? providerModels : fallbackEntries(profile, protocol)
   const key = auth?.type === "api" ? String(auth.key || "").trim() : ""
   if (!key) return fallback
+  // 缓存里放的是上游那张表（id + created），不是入口对象：同一把令牌列三次
+  // 目录只打一次上游，三种协议各自按自己的 npm 现拼条目。
   const hit = modelsCache.get(key)
-  if (hit && Date.now() - hit.at < MODELS_TTL_MS) return hit.value
+  if (hit && Date.now() - hit.at < MODELS_TTL_MS) return withProtocol(profile, hit.value, protocol, fallback)
   try {
     const res = await fetch(`${apiBase(profile)}${PATHS.models}`, {
       headers: { authorization: `Bearer ${key}`, "user-agent": "magpie-modelscope-hub" },
@@ -234,9 +243,7 @@ export async function modelsFor(profile, providerModels, auth, signal) {
       .slice(0, ENRICH_MAX)
     if (unknown.length) await Promise.all(unknown.map((m) => enrich(profile, m.id, key)))
 
-    const out = Object.fromEntries(rows.map((m) => [m.id, modelEntry(profile, m.id, m.created)]))
-    if (!Object.keys(out).length) return fallback
-    return rememberList(key, out)
+    return withProtocol(profile, rememberList(key, rows), protocol, fallback)
   } catch (err) {
     if (err?.signIn === "expired") throw err
     return fallback

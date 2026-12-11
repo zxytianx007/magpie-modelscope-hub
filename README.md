@@ -1,11 +1,15 @@
 # magpie-modelscope-hub
 
-魔搭（ModelScope）的 magpie 插件。装一个包，得到两个 provider：
+魔搭（ModelScope）的 magpie 插件。装一个包，两个站、三种协议，共六个 provider：
 
-| provider | 站点 | 能做什么 |
-| --- | --- | --- |
-| `modelscope-cn` | `modelscope.cn` | 调模型、魔粒用量卡、每日签到 |
-| `modelscope-ai` | `modelscope.ai` | 同上；账号要先在站点绑定阿里云，否则一律 403 |
+| provider | 站点 | 协议 | 能做什么 |
+| --- | --- | --- | --- |
+| `modelscope-cn` | `modelscope.cn` | OpenAI 兼容 | 调模型、魔粒用量卡、每日签到 |
+| `modelscope-cn-anthropic` | `modelscope.cn` | Anthropic | 同上，逐笔魔粒除外 |
+| `modelscope-cn-gpt` | `modelscope.cn` | OpenAI Responses | 同上，逐笔魔粒除外 |
+| `modelscope-ai` | `modelscope.ai` | OpenAI 兼容 | 同上；账号要先在站点绑定阿里云，否则一律 403 |
+| `modelscope-ai-anthropic` | `modelscope.ai` | Anthropic | 同上 |
+| `modelscope-ai-gpt` | `modelscope.ai` | OpenAI Responses | 同上 |
 
 模型目录、上下文窗口、图片能力、思考档位、魔粒倍率，全部来自仓库根目录的
 `catalog.json`，由 `scripts/sync-catalog.mjs` 探测生成。源码里没有手写的模型表。
@@ -30,6 +34,32 @@ magpie plugin login modelscope-ai
 ```
 
 同一个 provider 下可以放多个账号。每个账号的签到和余额各自独立，模型列表共用一份。
+六个 provider 各登录一次，同一站的另外两份协议填同一把令牌即可。
+
+---
+
+## 协议
+
+一个站三种协议，共用同一个 baseURL，由 AI SDK 包的 `npm` 决定走哪条路：
+
+| 后缀 | 协议 | npm | 上游路径 |
+| --- | --- | --- | --- |
+| 无 | OpenAI 兼容 | `@ai-sdk/openai-compatible` | `/v1/chat/completions` |
+| `-anthropic` | Anthropic | `@ai-sdk/anthropic` | `/v1/messages` |
+| `-gpt` | OpenAI Responses | `@ai-sdk/openai` | `/v1/responses` |
+
+三条路 2026-12-11 实测都在线，而且是三个独立的真路由：`/v1/messages` 回的是 Anthropic
+的 `{type:"error",…}` 信封，`/v1/responses` 与 `/v1/chat/completions` 回 OpenAI 的，
+随手编的路径回 `404 page not found`。
+
+**三份是三个 provider，不是一个 provider 的三个选项。** magpie 的一个 provider 只有
+一个 `npm`，协议是 provider 级的；要让三种协议同时在架只能拆开，否则只能整站二选一。
+
+不加后缀的那个是老 id，升级之后 magpie 里原有的配置和登录记录都还在。
+
+魔粒记账只做在 chat 那条路：`include_usage` 和 `usage.credit` 都是 OpenAI chat 的形态，
+塞进 `messages` / `responses` 的响应里会改坏上游原样的 usage 块。所以另外两个 provider
+的用量页只有账单卡，没有逐笔魔粒；计费本身照旧按次扣。
 
 ---
 
@@ -205,9 +235,11 @@ ModelScope 没有签到接口。`GET /api/v1/users/login/info` 本身就是一�
 node --test
 ```
 
-28 个用例。单元测试覆盖北京时间换算、账单汇总与分桶、用量卡三种形态、状态映射、窗口
-优先级、档位顺序、兜底筛选和两个 provider 的钩子形状；另有 1 个 catalog 完整性检查，
-以及 2 个端到端（本地假站点，跑通签到→到账→用量卡→模型列表，和 401 标记过期）。
+31 个用例。单元测试覆盖北京时间换算、账单汇总与分桶、用量卡三种形态、状态映射、窗口
+优先级、档位顺序、兜底筛选、六个 provider 的钩子形状与 npm、同一模型在三种协议下的
+providerID / npm 差异、Anthropic 补 `x-api-key` 而 GPT 只递 Bearer、以及三次列目录
+只打一次上游；另有 1 个 catalog 完整性检查，以及 2 个端到端（本地假站点，跑通
+签到→到账→用量卡→模型列表，和 401 标记过期）。
 
 ## 排错
 

@@ -1,12 +1,12 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { CN } from "../src/sites.mjs"
+import { AI, CN } from "../src/sites.mjs"
 import { beijingDay, bucketize, nextBeijingReset, summarize, vendorTime } from "../src/net.mjs"
 import { usageCard } from "../src/usage.mjs"
-import { fallbackEntries, modelEntry } from "../src/models.mjs"
+import { fallbackEntries, modelEntry, modelsFor, resetModelsCache } from "../src/models.mjs"
 import { _setCatalog, displayName, entryOf, loadCatalog, rateOf, statusFromValue } from "../src/catalog.mjs"
-import { ModelScopeAiPlugin, ModelScopeCnPlugin, _internal } from "../index.mjs"
+import { ModelScopeAiAnthropicPlugin, ModelScopeAiGptPlugin, ModelScopeAiPlugin, ModelScopeCnAnthropicPlugin, ModelScopeCnGptPlugin, ModelScopeCnPlugin, _internal } from "../index.mjs"
 
 const DAY = "2026-11-18"
 
@@ -340,15 +340,23 @@ test("withUsageOption 只给流式 chat 请求补 include_usage", () => {
   assert.equal(_internal.withUsageOption("https://x/v1/embeddings", other), other)
 })
 
-test("插件导出两个实例，每个都带 config / auth（loader、usage、checkin）/ provider", async () => {
+// 一个站三种协议，id 靠后缀分家：chat 不加后缀，装过的人那份配置和登录
+// 记录原样有效。
+const INSTANCES = [
+  [ModelScopeCnPlugin, "modelscope-cn", "魔搭 ModelScope（国内站）", "@ai-sdk/openai-compatible"],
+  [ModelScopeCnAnthropicPlugin, "modelscope-cn-anthropic", "魔搭 ModelScope（国内站） · Anthropic 协议", "@ai-sdk/anthropic"],
+  [ModelScopeCnGptPlugin, "modelscope-cn-gpt", "魔搭 ModelScope（国内站） · GPT 协议", "@ai-sdk/openai"],
+  [ModelScopeAiPlugin, "modelscope-ai", "魔搭 ModelScope（国际站）", "@ai-sdk/openai-compatible"],
+  [ModelScopeAiAnthropicPlugin, "modelscope-ai-anthropic", "魔搭 ModelScope（国际站） · Anthropic 协议", "@ai-sdk/anthropic"],
+  [ModelScopeAiGptPlugin, "modelscope-ai-gpt", "魔搭 ModelScope（国际站） · GPT 协议", "@ai-sdk/openai"],
+]
+
+test("插件导出六个实例（两个站 × 三种协议），每个都带 config / auth / provider", async () => {
   _setCatalog(undefined) // 上一条注入的假目录别带到这条：这里要看真 catalog 的兜底
   const tagged = _internal.withSignIn(new Response("x", { status: 401 }), "expired")
   assert.equal(tagged.status, 401)
   assert.equal(tagged.headers.get("x-magpie-sign-in"), "expired")
-  for (const [fn, id, name] of [
-    [ModelScopeCnPlugin, "modelscope-cn", "魔搭 ModelScope（国内站）"],
-    [ModelScopeAiPlugin, "modelscope-ai", "魔搭 ModelScope（国际站）"],
-  ]) {
+  for (const [fn, id, name, npm] of INSTANCES) {
     const plugin = await fn({})
     assert.equal(plugin.auth.provider, id)
     assert.equal(typeof plugin.auth.loader, "function")
@@ -358,7 +366,95 @@ test("插件导出两个实例，每个都带 config / auth（loader、usage、c
     const cfg = { provider: {} }
     await plugin.config(cfg)
     assert.equal(cfg.provider[id].name, name)
-    assert.equal(cfg.provider[id].npm, "@ai-sdk/openai-compatible")
+    assert.equal(cfg.provider[id].npm, npm)
     assert.ok(Object.keys(cfg.provider[id].models).length >= 1, `${id} 的兜底是空的`)
+    // 兜底条目也得挂在同一个 id 上，否则 magpie 会把模型记到隔壁协议名下
+    for (const model of Object.values(cfg.provider[id].models)) assert.equal(model.providerID, id)
   }
+})
+
+test("同一模型在三种协议下只有 providerID 和 npm 变化，其余读到的是同一份目录", () => {
+  _setCatalog(undefined)
+  const id = "deepseek-ai/DeepSeek-V3.2"
+  const chat = modelEntry(CN, id, undefined, "chat")
+  const anthropic = modelEntry(CN, id, undefined, "anthropic")
+  const gpt = modelEntry(CN, id, undefined, "gpt")
+  assert.deepEqual(
+    [chat.providerID, anthropic.providerID, gpt.providerID],
+    ["modelscope-cn", "modelscope-cn-anthropic", "modelscope-cn-gpt"],
+  )
+  assert.deepEqual(
+    [chat.api.npm, anthropic.api.npm, gpt.api.npm],
+    ["@ai-sdk/openai-compatible", "@ai-sdk/anthropic", "@ai-sdk/openai"],
+  )
+  // 端点、上限、能力不该被协议改写：三条路打的是同一个 baseURL。
+  assert.equal(anthropic.api.url, chat.api.url)
+  assert.equal(gpt.api.id, chat.api.id)
+  assert.deepEqual(anthropic.limit, chat.limit)
+  assert.deepEqual(gpt.input, chat.input)
+  // 国际站的同名 id 不会串到国内站的目录里
+  const ai = modelEntry(AI, id, undefined, "anthropic")
+  assert.equal(ai.providerID, "modelscope-ai-anthropic")
+  assert.notEqual(ai.api.url, chat.api.url)
+})
+
+async function withStubbedFetch(payload, run) {
+  const seen = []
+  const original = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    seen.push({ url: String(input), headers: new Headers(init?.headers) })
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    await run(seen)
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+test("Anthropic 实例补 x-api-key，GPT 实例只递 Bearer，三条路都带同一把令牌", async () => {
+  const key = "ms-testtoken-0123456789"
+  const cases = [
+    [ModelScopeCnAnthropicPlugin, "/v1/messages", { type: "message", content: [] }, true],
+    [ModelScopeCnGptPlugin, "/v1/responses", { output: [] }, false],
+  ]
+  for (const [fn, path, body, wantsApiKey] of cases) {
+    await withStubbedFetch(body, async (seen) => {
+      const plugin = await fn({})
+      const { baseURL, fetch: go } = await plugin.auth.loader(async () => ({ type: "api", key }))
+      assert.equal(baseURL, "https://api-inference.modelscope.cn/v1")
+      const res = await go(`${baseURL}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "deepseek-ai/DeepSeek-V3.2", messages: [] }),
+      })
+      assert.equal(res.status, 200)
+      const sent = seen.at(-1)
+      assert.equal(sent.url, `https://api-inference.modelscope.cn/v1${path}`)
+      assert.equal(sent.headers.get("authorization"), `Bearer ${key}`)
+      assert.equal(sent.headers.get("x-api-key"), wantsApiKey ? key : null)
+      // 非 chat 协议原样交回上游响应，不去补 usage.credit
+      assert.deepEqual(await res.json(), body)
+    })
+  }
+})
+
+test("同一把令牌列三次目录只打一次上游，条目按协议各自拼", async () => {
+  _setCatalog(undefined)
+  resetModelsCache()
+  const key = "ms-testtoken-0123456789"
+  const listing = { data: [{ id: "deepseek-ai/DeepSeek-V3.2", created: 1750000000 }] }
+  await withStubbedFetch(listing, async (seen) => {
+    const auth = { type: "api", key }
+    const chat = await modelsFor(CN, undefined, auth, undefined, "chat")
+    const anthropic = await modelsFor(CN, undefined, auth, undefined, "anthropic")
+    const gpt = await modelsFor(CN, undefined, auth, undefined, "gpt")
+    // 补探（enrich）也会发请求，这里只数列目录那一个
+    assert.equal(seen.filter((r) => r.url.endsWith("/v1/models")).length, 1, "三次列目录打了不止一次上游")
+    assert.equal(chat["deepseek-ai/DeepSeek-V3.2"].providerID, "modelscope-cn")
+    assert.equal(anthropic["deepseek-ai/DeepSeek-V3.2"].providerID, "modelscope-cn-anthropic")
+    assert.equal(gpt["deepseek-ai/DeepSeek-V3.2"].providerID, "modelscope-cn-gpt")
+  })
+  _setCatalog(undefined)
+  resetModelsCache()
 })

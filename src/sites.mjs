@@ -57,6 +57,38 @@ export const PATHS = {
 // 每日发放的规则名。这一档魔粒 24 小时过期，不累积。
 export const DAILY_RULES = ["daily_active", "aliyun_bindlogin"]
 
+// 三种线上协议。同一批模型，三条路，baseURL 都是 .../v1 —— AI SDK 自己拼
+// /chat/completions、/messages、/responses。magpie 按 model.api.npm 选实现，
+// 所以协议只能在这一层声明，没得在请求里临时换。
+//
+// 实测（2026-12-11，无令牌探活）：两站的三个端点都在线。/v1/messages 回的是
+// Anthropic 的 error 信封 {type:"error",error:{type,...}}，/v1/responses 与
+// /v1/chat/completions 回 OpenAI 的 {error:{message,...}}，而不存在的路径回
+// "404 page not found" —— 三个是真路由，不是兜底页。
+export const PROTOCOLS = {
+  // 老 id 不加后缀：装过的人在 magpie 里那份配置和登录记录原样有效。
+  chat: { tag: "", npm: "@ai-sdk/openai-compatible", title: "" },
+  anthropic: { tag: "-anthropic", npm: "@ai-sdk/anthropic", title: " · Anthropic 协议" },
+  gpt: { tag: "-gpt", npm: "@ai-sdk/openai", title: " · GPT 协议" },
+}
+
+export const PROTOCOL_NAMES = Object.keys(PROTOCOLS)
+
+export function wireOf(protocol) {
+  return PROTOCOLS[protocol] ?? PROTOCOLS.chat
+}
+
+// 对外露出的 provider id。内部查表一律用 profile.id，只有 provider.id、
+// auth.provider、model.providerID 和账号写回用这个 —— 一个站三份协议，
+// 目录、用量和目录缓存仍然是同一份。
+export function providerIdOf(profile, protocol) {
+  return `${profile.id}${wireOf(protocol).tag}`
+}
+
+export function providerNameOf(profile, protocol) {
+  return `${profile.name}${wireOf(protocol).title}`
+}
+
 // 站点地址、API 地址都可以用环境变量盖掉（测试与自建网关）。
 export function apiBase(profile) {
   const v = process.env[profile.envApi]

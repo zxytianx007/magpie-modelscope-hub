@@ -25,7 +25,8 @@ export async function saveAccountName(profile, client, auth, payload, uid) {
   if (name === String(auth.accountId ?? "") && (!uid || uid === String(auth.uid ?? ""))) return
   try {
     await client.auth.set({
-      path: { id: profile.id },
+      // 一个站三种协议是三条独立的 provider 记录，账号名要写回自己那条。
+      path: { id: profile.providerId ?? profile.id },
       body: { ...auth, accountId: name, ...(uid ? { uid } : {}) },
     })
   } catch {
