@@ -61,6 +61,25 @@ magpie plugin login modelscope-ai
 塞进 `messages` / `responses` 的响应里会改坏上游原样的 usage 块。所以另外两个 provider
 的用量页只有账单卡，没有逐笔魔粒；计费本身照旧按次扣。
 
+### 实测能力（2026-12-11，国际站，`deepseek-ai/DeepSeek-V4.1-Flash-1017`）
+
+三条路都是原生实现，不是把 OpenAI 的壳套上去：
+
+| 能力 | chat | anthropic | gpt |
+| --- | --- | --- | --- |
+| 基本对话 | ✓ | ✓ | ✓ |
+| 工具调用 | ✓ | ✓ `stop_reason=tool_use` + `tool_use` 块 | ✓ |
+| 思考块 | — | ✓ `thinking` 块 | ✓ `output` 里的 `reasoning` 项 |
+| 多轮上下文 | ✓ | ✓ | ✓ `previous_response_id` |
+| 显式缓存 | — | 收下 `cache_control` 但不生效 | — |
+
+`cache_control` 那条要留神：不报错，也不缓存——`usage` 里没有 `cache_creation_input_tokens`
+或 `cache_read_input_tokens`，等于每次全量重发系统提示。Claude Code 这种把长系统提示标了
+ephemeral 的客户端接上来，账单会比预期高，但不会出错。
+
+`/v1/models` **不鉴权**：随便一把令牌、甚至不带令牌都能列出目录。所以「模型列表能出来」
+不能当成令牌有效的证据，令牌失效只会在推理、用量或签到那几处露出来。
+
 ---
 
 ## 模型目录
@@ -250,6 +269,7 @@ providerID / npm 差异、Anthropic 补 `x-api-key` 而 GPT 只递 Bearer、以�
 | 卡片只有「合计」，没有今日发放 | 账单读不到（风控或网络），余额是好的 |
 | 签到报「被魔搭风控拒绝（HTTP 403）」 | 站点风控；`failed` 半小时后重试，别频繁手动点 |
 | 国际站整站 403 | 账号没绑阿里云，去 `modelscope.ai/my/settings/account` 绑一下 |
+| 三个协议都是 401，但模型列表正常 | 令牌属于另一个站。`/v1/models` 不鉴权，别拿它判断令牌死活；`curl -H "Authorization: Bearer ms-…" https://modelscope.ai/openapi/v1/users/me` 能问出令牌是哪一站的 |
 
 ## 不做的事
 
